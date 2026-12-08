@@ -17,14 +17,14 @@
 // {"scenario": {...}, "outputFile": "..."}
 
 import {spawnSync} from 'child_process';
-import {mkdtempSync, rmSync} from 'fs';
+import {existsSync, mkdtempSync, readFileSync, rmSync} from 'fs';
 import {tmpdir} from 'os';
 import {dirname, join, resolve} from 'path';
 import sharp from 'sharp';
 import {fileURLToPath} from 'url';
 
 const RENDERER_DIR = dirname(fileURLToPath(import.meta.url));
-const EXECUTABLE = join(
+const EXECUTABLE = process.env.VK_GLTF_RENDERER_EXE || join(
     RENDERER_DIR, '..', '..', '..', 'vk_gltf_renderer', '_bin', 'Release',
     process.platform === 'win32' ? 'vk_gltf_renderer.exe' : 'vk_gltf_renderer');
 
@@ -67,10 +67,14 @@ const up = [
 const cameraString = `{${eye.join(', ')}}, {${center.join(', ')}}, {${
     up.join(', ')}}, {${verticalFoV}}`;
 
-// The renderer only writes PNG or JPEG, so render a PNG into a temporary
-// directory and convert it to lossless WebP afterwards.
+// The renderer writes lossless WebP itself (a vk_gltf_renderer from after
+// v2026.12; older ones silently write a PNG, which is checked below). A skybox
+// scenario needs its alpha dropped afterwards, so it renders into a temporary
+// directory first; the others are written straight to the output file.
 const tempDirectory = mkdtempSync(join(tmpdir(), 'vk-gltf-renderer-'));
-const pngFile = join(tempDirectory, 'render.png');
+const renderFile = scenario.renderSkybox ?
+    join(tempDirectory, 'render.webp') :
+    outputFile;
 
 // Scenario paths are relative to the renderer's directory.
 const args = [
@@ -80,10 +84,20 @@ const args = [
   '--scenefile', resolve(RENDERER_DIR, scenario.model),
   '--hdrfile', resolve(RENDERER_DIR, scenario.lighting),
   '--cameraString', cameraString,
-  '--frames', '128',
-  '--ptMaxSamples', '128',
-  '--ptSamples', '1',
-  '--ptAdaptiveSampling', '0',
+  // Render the scene's initial pose: a playing animation restarts the sample
+  // accumulation every frame, so --ptMaxSamples would never be reached.
+  '--animPlay', '0',
+  // 1024 samples per pixel (was 128): with more samples the denoiser keeps
+  // faint fine texture detail (e.g. the ABeautifulGame board's normal map
+  // grain) instead of treating it as noise.
+  // Run until ptMaxSamples is reached; 
+  '--frames', '0',
+  '--ptMaxSamples', '1024',
+  // auto-SPP (adaptive sampling, the Throughput target in headless runs) picks the samples per frame.
+  '--ptAdaptiveSampling', '1',
+  // Disable the firefly clamp: the default (auto) clips bright but valid
+  // specular reflections of the environment and dims glossy surfaces.
+  '--ptFireflyClamp', '0',
   '--oidnEnable', '1',
   '--oidnQuality', '2',
   '--renderSystem', '0',
@@ -93,7 +107,7 @@ const args = [
   '--tmMethod', '3',
   '--tmExposure', `${1 / 0.6}`,
   '--tmDither', '0',
-  '--output', pngFile,
+  '--output', renderFile,
 ];
 
 if (!scenario.renderSkybox) {
@@ -117,21 +131,41 @@ if (result.error != null) {
 
 try {
   if (status === 0) {
-    let image = sharp(pngFile);
-    // The path tracer writes zero alpha wherever a primary ray misses the
-    // scene, even though the environment is in the color channels. Drop the
-    // alpha to make the skybox visible.
-    if (scenario.renderSkybox) {
-      image = image.removeAlpha();
+    // An older renderer saves a PNG next to the requested path instead.
+    if (!existsSync(renderFile)) {
+      throw new Error(
+          `${EXECUTABLE} did not write ${renderFile}: use a vk_gltf_renderer ` +
+          `that saves WebP`);
     }
-    await image.webp({lossless: true, exact: true, effort: 6})
-        .toFile(outputFile);
+    // Decode from memory: sharp would keep the file open on Windows, which
+    // then refuses to remove the temporary directory.
+    const renderData = readFileSync(renderFile);
+    const {format} = await sharp(renderData).metadata();
+    if (format !== 'webp') {
+      throw new Error(
+          `${EXECUTABLE} wrote ${format}, not WebP: use a vk_gltf_renderer ` +
+          `that saves WebP`);
+    }
+    // The path tracer writes zero alpha wherever a primary ray misses the
+    // scene, even though the environment (kept in the WebP's color channels)
+    // is there. Drop the alpha to make the skybox visible.
+    if (scenario.renderSkybox) {
+      await sharp(renderData)
+          .removeAlpha()
+          .webp({lossless: true, exact: true, effort: 6})
+          .toFile(outputFile);
+    }
   }
 } catch (error) {
   console.error(error);
   status = 1;
 } finally {
-  rmSync(tempDirectory, {recursive: true, force: true});
+  rmSync(tempDirectory, {
+    recursive: true,
+    force: true,
+    maxRetries: 5,
+    retryDelay: 200,
+  });
 }
 
 process.exit(status);

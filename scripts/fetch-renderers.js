@@ -37,7 +37,7 @@ const REPOSITORIES = [
   {
     directory: 'vk_gltf_renderer',
     url: 'https://github.com/nvpro-samples/vk_gltf_renderer.git',
-    commit: '8c0ef8357b19acd05f5ae988a6c9cb912f39909b',
+    commit: '6d269086f9306fcccb1dbfe010d38578709d8793',  // 2026-12-08, after v2026.12
   },
 ];
 
